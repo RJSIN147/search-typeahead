@@ -1,3 +1,9 @@
+# Reference source directory (not part of this project)
+xyz/
+
+# OpenCode runtime metadata
+.omo/
+
 # Python virtual environments
 .venv/
 venv/
