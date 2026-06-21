@@ -1,8 +1,11 @@
-"""Tests for in-process metrics collection."""
+"""Tests for in-process metrics collection and the metrics endpoint."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
+from fastapi.testclient import TestClient
 
 from src.metrics import (
     get_metrics_snapshot,
@@ -51,3 +54,47 @@ def test_rates_are_none_without_samples() -> None:
     assert snapshot["latency_ms"]["p95"] is None
     assert snapshot["cache"]["hit_rate"] is None
     assert snapshot["batch"]["write_reduction_ratio"] is None
+
+
+def test_metrics_endpoint_returns_defaults(client: TestClient) -> None:
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    payload = response.json()
+
+    assert "latency_ms" in payload
+    assert "cache" in payload
+    assert "database" in payload
+    assert "batch" in payload
+    assert payload["cache"]["hit_rate"] is None
+    assert payload["batch"]["search_events"] == 0
+
+
+def test_metrics_reflect_cache_hits_and_db_reads(client: TestClient) -> None:
+    client.get("/suggest", params={"q": "iph"})
+    client.get("/suggest", params={"q": "iph"})
+
+    response = client.get("/metrics")
+    payload = response.json()
+
+    assert payload["cache"]["hits"] == 1
+    assert payload["cache"]["misses"] == 1
+    assert payload["cache"]["hit_rate"] == 0.5
+    assert payload["database"]["reads"] == 1
+
+
+def test_metrics_reflect_search_events_and_batch_reduction(
+    client: TestClient,
+) -> None:
+    for index in range(100):
+        client.post("/search", json={"query": f"metric query {index}"})
+
+    time.sleep(0.15)
+
+    response = client.get("/metrics")
+    payload = response.json()
+
+    assert payload["batch"]["search_events"] == 100
+    assert payload["database"]["writes"] >= 1
+    assert payload["batch"]["write_reduction_ratio"] == pytest.approx(
+        100 / payload["database"]["writes"]
+    )
