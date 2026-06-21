@@ -250,7 +250,7 @@ def test_invalidate_prefixes_partial_failure_logs_and_deletes_healthy_nodes(
     fake_clients: dict[str, FakeRedis],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    query = "xyz"
+    query = "qrs"
     ring = ConsistentHashRing(NODE_NAMES)
     failing_node: str | None = None
 
