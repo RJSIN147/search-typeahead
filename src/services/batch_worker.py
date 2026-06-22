@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +12,8 @@ from src.cache.cache_manager import CacheManager
 from src.config import DATABASE_PATH
 from src.database import increment_counts
 from src.metrics import record_batch_flush
+
+logger = logging.getLogger(__name__)
 
 
 async def run_batch_worker(
@@ -23,6 +26,7 @@ async def run_batch_worker(
     """Consume search events, aggregate counts, and flush on timer or size threshold."""
     from src import config
 
+    logger.info("Batch worker starting")
     buffer: dict[str, int] = {}
     last_flush_at = time.monotonic()
     resolved_db_path = db_path if db_path is not None else DATABASE_PATH
@@ -40,12 +44,15 @@ async def run_batch_worker(
     async def flush_buffer() -> None:
         nonlocal buffer, last_flush_at
         if not buffer:
+            logger.debug("Flush timer fired with empty buffer")
+            last_flush_at = time.monotonic()
             return
 
         updates = list(buffer.items())
         buffer = {}
         last_flush_at = time.monotonic()
 
+        logger.info("Flushing %d query update(s)", len(updates))
         record_batch_flush(len(updates))
         await asyncio.to_thread(increment_counts, updates, resolved_db_path)
         cache_manager = cache_manager_provider()
@@ -55,18 +62,21 @@ async def run_batch_worker(
         while True:
             elapsed = time.monotonic() - last_flush_at
             timeout = max(0.0, current_flush_interval() - elapsed)
+            logger.debug("Waiting for search event (timeout=%.3fs)", timeout)
             try:
                 query, count = await asyncio.wait_for(queue.get(), timeout=timeout)
             except asyncio.TimeoutError:
                 await flush_buffer()
                 continue
 
+            logger.info("Received search event: %r", query)
             buffer[query] = buffer.get(query, 0) + count
             queue.task_done()
 
             if len(buffer) >= current_batch_size():
                 await flush_buffer()
     except asyncio.CancelledError:
+        logger.info("Batch worker cancelled, flushing remaining buffer")
         while True:
             try:
                 query, count = queue.get_nowait()

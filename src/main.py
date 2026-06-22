@@ -1,6 +1,7 @@
 """FastAPI application entry point."""
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -19,13 +20,23 @@ from src.services.decay_scheduler import run_decay_scheduler
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+logger = logging.getLogger(__name__)
+
 background_tasks: set[asyncio.Task[object]] = set()
 
 
 def _track(task: asyncio.Task[object]) -> asyncio.Task[object]:
     """Register a background task for cancellation on shutdown."""
     background_tasks.add(task)
-    task.add_done_callback(background_tasks.discard)
+
+    def _on_done(done_task: asyncio.Task[object]) -> None:
+        background_tasks.discard(done_task)
+        if not done_task.cancelled():
+            exc = done_task.exception()
+            if exc is not None:
+                logger.exception("Background task failed: %s", exc)
+
+    task.add_done_callback(_on_done)
     return task
 
 

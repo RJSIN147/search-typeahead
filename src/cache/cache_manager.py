@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import redis.asyncio as aioredis
+from redis.exceptions import RedisError
 
 from src.cache.consistent_hash import ConsistentHashRing
 from src.config import (
@@ -126,19 +127,25 @@ class CacheManager:
         client = self._client_for_prefix(prefix)
         cache_key = self._cache_key(prefix)
 
-        cached = await client.get(cache_key)
-        if cached is not None:
-            self._hits += 1
-            return self._deserialize(cached)
+        try:
+            cached = await client.get(cache_key)
+            if cached is not None:
+                self._hits += 1
+                return self._deserialize(cached)
+        except RedisError as exc:
+            logger.warning("Cache read failed for prefix %r: %s", prefix, exc)
 
         self._misses += 1
         lock = self._get_lock(prefix)
         async with lock:
-            cached = await client.get(cache_key)
-            if cached is not None:
-                self._hits += 1
-                self._misses -= 1
-                return self._deserialize(cached)
+            try:
+                cached = await client.get(cache_key)
+                if cached is not None:
+                    self._hits += 1
+                    self._misses -= 1
+                    return self._deserialize(cached)
+            except RedisError as exc:
+                logger.warning("Cache read failed for prefix %r: %s", prefix, exc)
 
             suggestions = await asyncio.to_thread(
                 self._db_loader,
@@ -159,7 +166,10 @@ class CacheManager:
         client = self._client_for_prefix(prefix)
         cache_key = self._cache_key(prefix)
         ttl_seconds = self._ttl_seconds if ttl is None else ttl
-        await client.set(cache_key, self._serialize(data), ex=ttl_seconds)
+        try:
+            await client.set(cache_key, self._serialize(data), ex=ttl_seconds)
+        except RedisError as exc:
+            logger.warning("Cache write failed for prefix %r: %s", prefix, exc)
 
     def get_node_for_prefix(self, prefix: str) -> str:
         """Return the Redis node name responsible for a prefix."""
@@ -173,13 +183,27 @@ class CacheManager:
         client = self._client_for_prefix(prefix)
         cache_key = self._cache_key(prefix)
 
-        cached = await client.get(cache_key)
+        try:
+            cached = await client.get(cache_key)
+        except RedisError as exc:
+            logger.warning("Cache inspect failed for prefix %r: %s", prefix, exc)
+            return {
+                "prefix": prefix,
+                "node": node_name,
+                "cache_key": cache_key,
+                "hit": False,
+                "ttl_remaining": None,
+            }
+
         hit = cached is not None
         ttl_remaining: int | None = None
         if hit:
-            ttl = await client.ttl(cache_key)
-            if ttl >= 0:
-                ttl_remaining = ttl
+            try:
+                ttl = await client.ttl(cache_key)
+                if ttl >= 0:
+                    ttl_remaining = ttl
+            except RedisError as exc:
+                logger.warning("Cache TTL read failed for prefix %r: %s", prefix, exc)
 
         return {
             "prefix": prefix,
