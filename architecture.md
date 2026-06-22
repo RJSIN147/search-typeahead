@@ -1,123 +1,129 @@
 # Architecture
 
-## System Diagram
+## Overview
+
+This is a read-heavy typeahead service. The source of truth is SQLite; Redis is the expected cache layer, but the service keeps working if Redis is unavailable by serving suggestions directly from SQLite.
+
+Three things run continuously inside the FastAPI lifespan:
+
+1. **HTTP API** — handles `/suggest`, `/search`, `/trending`, `/cache/debug`, `/metrics`, and the static UI.
+2. **Batch worker** — drains an `asyncio.Queue` of search events, aggregates them, and flushes to SQLite.
+3. **Decay scheduler** — once per day multiplies every query count by 0.9 and flushes the suggestion cache.
+
+## System diagram
 
 ```mermaid
 flowchart TB
-    subgraph Client["Browser"]
-        SI["Search Input + Debounce"]
-        SD["Suggestions Dropdown"]
-        TP["Trending Panel"]
+    subgraph Browser
+        Input[Search input + debounce]
+        Dropdown[Suggestions dropdown]
+        TrendingPanel[Trending panel]
     end
 
-    subgraph FastAPI["FastAPI (lifespan)"]
-        MW["Latency Middleware"]
-        SR["GET /suggest"]
-        SER["POST /search"]
-        TR["GET /trending"]
-        DR["GET /cache/debug"]
-        MR["GET /metrics"]
+    subgraph FastAPI
+        MW[Latency middleware]
+        Suggest[GET /suggest]
+        Search[POST /search]
+        TrendingAPI[GET /trending]
+        Debug[GET /cache/debug]
+        Metrics[GET /metrics]
 
-        Q["asyncio.Queue"]
-        BW["Batch Worker"]
-        DS["Decay Scheduler"]
+        Queue[asyncio.Queue]
+        Worker[Batch worker]
+        Decay[Decay scheduler]
 
-        CH["Consistent Hash Ring"]
-        DB["SQLite + WAL"]
+        Ring[Consistent hash ring]
+        SQLite[(SQLite + WAL)]
     end
 
-    subgraph Redis["Redis Cluster (4 nodes)"]
-        R1["redis-1 :6379"]
-        R2["redis-2 :6380"]
-        R3["redis-3 :6381"]
-        R4["redis-4 :6382"]
+    subgraph RedisNodes[Redis cache layer]
+        R1[redis-1 :6379]
+        R2[redis-2 :6380]
+        R3[redis-3 :6381]
+        R4[redis-4 :6382]
     end
 
-    SI --> MW
-    MW --> SR
-    MW --> SER
-    SR --> CH --> Redis
-    SR --> DB
-    SER --> Q --> BW --> DB
-    BW --> CH
-    DS --> DB
-    DS --> Redis
-    MR --> DB
+    Input --> MW --> Suggest
+    MW --> Search --> Queue --> Worker --> SQLite
+    Worker --> Ring --> RedisNodes
+    Suggest --> Ring --> RedisNodes
+    Suggest -.miss.-> SQLite
+    Decay --> SQLite
+    Decay --> Ring --> RedisNodes
+    Metrics --> SQLite
 ```
 
-## Why Not a Trie?
+## Request flows
 
-A **prefix trie** (or compressed trie / DAFSA) is the classic in-memory structure for autocomplete: O(prefix length) lookup, natural top-K by stored counts at nodes.
+### Suggest: `GET /suggest?q=iph`
 
-We **rejected a trie** for this implementation because:
+1. Reject empty or whitespace-only prefixes (`MIN_PREFIX_LENGTH = 1`).
+2. Hash the prefix to pick a Redis node.
+3. If the key exists in Redis, return it.
+4. On a miss, lock the prefix to prevent a thundering herd.
+5. Re-check Redis under the lock, then load from SQLite with `LIKE 'iph%'` using the prefix index.
+6. Write the result back to Redis with a TTL, then return it.
 
-1. **Persistence and scale** — Our source of truth is SQLite with 200K+ rows. Keeping a full trie in memory duplicates the dataset and complicates recovery after restarts.
-2. **Distributed cache** — The design shards **per-prefix keys** across Redis nodes via consistent hashing. A trie would live on one process; replicating or partitioning a mutable trie across nodes adds coordination overhead that prefix-key caching avoids.
-3. **Write amplification** — Each search updates counts. With a trie, many nodes along the path may need updates. Batched SQLite `UPSERT` + lazy Redis invalidation is simpler and matches the taught flow.
-4. **MVP fit** — `LIKE 'prefix%'` with a collation index on `query` is sufficient at demo scale; the non-empty prefix gate bounds scan cost.
+If Redis is down, the Redis steps log warnings and the request falls through to SQLite.
 
-**Trade-off:** DB fallback on cache miss is slower than a hot in-memory trie, but Redis caching + thundering-herd locks make repeated prefixes fast.
+### Search: `POST /search`
 
-## Consistent Hashing
+1. Validate and strip the query; reject empty strings.
+2. Push `(query, 1)` onto the global queue and return `{"message": "Searched"}` immediately.
+3. The batch worker aggregates events into a `dict[query, count]`.
+4. When the buffer reaches 100 entries or 10 seconds pass, flush:
+   - one SQLite `UPSERT` for all buffered queries
+   - delete the prefix keys for those queries from Redis
+5. On shutdown, any remaining buffered events are flushed before exit.
 
-Four independent Redis instances act as a **distributed cache**, not Redis Cluster. A **consistent hash ring** (MD5, 150 virtual nodes per physical node) maps each prefix string to exactly one node.
+This turns many identical searches into a single DB write.
 
-**Why consistent hashing?**
+### Trending: `GET /trending?limit=10`
 
-| Benefit | Explanation |
-|---------|-------------|
-| Stable routing | Same prefix always maps to the same node → high hit rate |
-| Minimal remapping | Adding/removing a node only moves ~1/N of keys |
-| No single hot spot | Virtual nodes spread prefixes evenly across machines |
-| Simple client logic | Application picks the node; no central proxy required |
+Reads `queries` ordered by `count DESC`. No cache layer here; the dataset is small enough that SQLite serves it directly.
 
-**Flow:** `get_node("iph")` → `redis-2` → `GET suggest:iph`. Invalidation deletes `suggest:i`, `suggest:ip`, `suggest:iph`, … on their respective nodes.
+### Decay
 
-## Non-Empty Prefix Gate
-
-Suggestions return `[]` until the user types at least one character (`MIN_PREFIX_LENGTH`):
-
-- `src/database.py` — skips SQL for empty prefixes
-- `GET /suggest` — enforces gate before cache/DB
-- `src/static/app.js` — no API call until length ≥ 1
-
-Short prefixes match too many rows (e.g. `"a"` → huge scan). The gate keeps miss-path SQLite queries bounded.
-
-## Request Flows
-
-### Suggest (`GET /suggest?q=iph`)
-
-1. Reject if `len(q.lstrip()) < MIN_PREFIX_LENGTH`
-2. `consistent_hash.get_node(prefix)` → Redis node
-3. Cache hit → return JSON suggestions
-4. Cache miss → acquire per-prefix `asyncio.Lock`
-5. Double-check cache; on still-miss, `asyncio.to_thread(get_suggestions_by_prefix)`
-6. Store in Redis with TTL 300s; return results
-
-### Search (`POST /search`)
-
-1. Validate non-empty query; return `{"message": "Searched"}` immediately
-2. Push `(query, 1)` onto global `asyncio.Queue`; increment search-event metric
-3. Batch worker aggregates into `{query: accumulated_count}`
-4. Flush when buffer ≥ 100 queries **or** 10s timer elapses
-5. `increment_counts` (single DB write per flush) + lazy invalidation of all prefixes for updated queries
-
-**Write reduction:** 50 identical searches → 1 buffer entry → 1 DB flush. Metrics expose `write_reduction_ratio = search_events / db_writes`.
-
-### Nightly Decay
-
-Every 24 hours the decay scheduler runs:
+Every 24 hours:
 
 ```sql
-UPDATE queries SET count = CAST(count * 0.9 AS INTEGER) WHERE count > 0;
+UPDATE queries
+SET count = CAST(count * 0.9 AS INTEGER)
+WHERE count > 0;
 ```
 
-Then flushes all suggestion cache keys so stale rankings expire. This is a **scheduled night script**, not per-write exponential moving average — simpler and aligned with the lecture.
+Then all suggestion cache keys are deleted so the next requests rebuild rankings from the decayed counts.
 
-## SQLite Schema
+## Design decisions
+
+### Why not a trie?
+
+A prefix trie is the textbook autocomplete structure, but we deliberately avoided it:
+
+- **Persistence** — The database already holds 200K+ rows. Maintaining a separate in-memory trie duplicates state and complicates restarts.
+- **Sharding** — Consistent hashing maps short prefix keys to independent Redis nodes. A trie would need either a single hot instance or a complex partitioning scheme.
+- **Writes** — Each search would walk and update many trie nodes. Batched SQLite upserts plus lazy invalidation are simpler and match the intended offline/night-script pattern.
+- **Scale** — At this demo size an indexed `LIKE 'prefix%'` query is fast enough; the non-empty prefix gate prevents unbounded scans.
+
+The trade-off is that a cold cache miss is slower than a hot trie, but repeated prefixes are cached and protected by locks.
+
+### Consistent hashing
+
+Four standalone Redis instances are treated as a distributed cache, not as a managed Redis Cluster. A ring with 150 virtual nodes per physical node maps each prefix to exactly one instance.
+
+Benefits:
+
+- Same prefix always routes to the same node, giving predictable hit rates.
+- Adding or removing a node only remaps about 1/N of the keys.
+- Virtual nodes spread load evenly.
+- The client chooses the node directly, so no proxy or coordinator is required.
+
+Example: `get_node("iph")` may return `redis-2`, so the key `suggest:iph` lives there. Invalidation deletes `suggest:i`, `suggest:ip`, `suggest:iph`, etc., on their assigned nodes.
+
+### SQLite schema
 
 ```sql
-PRAGMA journal_mode=WAL;
+PRAGMA journal_mode = WAL;
 
 CREATE TABLE queries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,27 +135,24 @@ CREATE TABLE queries (
 CREATE INDEX idx_queries_prefix ON queries(query COLLATE NOCASE);
 ```
 
-`COLLATE NOCASE` prevents case-sensitive duplicate queries. LIKE patterns escape `%` and `_` for literal prefix matching.
+`COLLATE NOCASE` makes `query` case-insensitive for both uniqueness and prefix matching. The `LIKE` escape logic treats `%` and `_` as literals.
 
-## Observability (`GET /metrics`)
+### Metrics
+
+`GET /metrics` returns a snapshot of:
 
 | Metric | Source |
-|--------|--------|
-| `latency_ms.p95` | Rolling window (1000 samples) from HTTP middleware |
+|---|---|
+| `latency_ms.p95` | Rolling 1000-sample window from the latency middleware |
 | `cache.hit_rate` | `hits / (hits + misses)` from `CacheManager` |
-| `database.reads` / `writes` | Counters in `database.py` |
-| `batch.search_events` | Incremented on each `POST /search` |
+| `database.reads` / `database.writes` | Counters around SQLite queries |
+| `batch.search_events` | Incremented on every `POST /search` |
 | `batch.write_reduction_ratio` | `search_events / db_writes` |
 
-## Background Tasks (Lifespan)
+### Background task lifecycle
 
-| Task | Role |
-|------|------|
-| Batch worker | Consume search queue, flush to SQLite, invalidate cache |
-| Decay scheduler | Daily count decay + full cache flush |
+Both background tasks are created during app startup and cancelled on shutdown. The batch worker drains its queue and flushes any remaining buffer before exiting; uncaught exceptions are logged.
 
-On shutdown: cancel tasks, flush remaining batch buffer, close Redis clients.
+## Dataset
 
-## Dataset Strategy
-
-See [README.md](README.md#dataset). Default dev workflow uses 200K synthetic queries; AmazonQAC is recommended when exporting real autocomplete training data.
+See the README for how to generate or import query data. The default development path uses 200,000 synthetic rows; a larger real-world corpus can be imported via `scripts/load_data.py`.
